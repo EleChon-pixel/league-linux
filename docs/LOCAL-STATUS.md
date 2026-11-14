@@ -32,7 +32,8 @@ Known problems:
 - The window watcher's guard against quitting during a match load has not been
   checked in a matchmade game (a Practice Tool game loaded and ran without the
   session ending).
-- Metal reports 4096 MB of VRAM for the Intel GPU (a Mac mini reports 1536 MB), and
+- Metal gives the client and the game a 4096 MB working set (`system_profiler`
+  shows the mini's 1536 MB; with Metal at 1536 MB the League client's lobby froze), and
   the game logs "Metal Device timed out giving us a Drawable" once or twice while
   loading.
 
