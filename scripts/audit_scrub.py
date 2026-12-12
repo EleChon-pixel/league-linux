@@ -1,43 +1,75 @@
-"""Redaction shared by the audit recorders: credentials, tokens and account names are
-replaced by a length marker before anything is written to an audit log."""
+"""Shared, conservative projection for diagnostics. Never fall back to raw text."""
 import base64
-import binascii
 import json
 import re
+from urllib.parse import urlsplit
 
-SECRET_HEADERS = {"authorization", "cookie", "set-cookie", "x-riot-entitlements-jwt",
-                  "proxy-authorization"}
-# Base64 JSON platform descriptions (OS, version, chipset): the point of the audit.
-DECODED_HEADERS = {"x-riot-clientplatform"}
-SECRET_KEYS = re.compile(r"(pass(word)?|token|secret|jwt|session|cookie|auth|code|"
-                         r"entitlement|signature|nonce|puuid|credential|username|email|login|"
-                         r"gamename|tagline|summonername|displayname)", re.I)
-# JWTs and long opaque strings inside free text (query strings, form bodies).
-SECRET_VALUES = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*")
 MAX_BODY = 64 * 1024
-
-
-def redacted(value):
-    return "<redacted %d chars>" % len(str(value))
+REDACTED = "<redacted>"
+PLATFORM = {"os", "platform", "platformtype", "platformos", "architecture",
+            "platformchipset", "platformosversion", "osversion", "cpucores",
+            "memorymb", "screenwidth", "screenheight"}
+ENUM = {"mac", "macos", "osx", "windows", "linux", "x86", "x64", "amd64",
+        "x86_64", "arm64", "intel", "apple", "pc"}
 
 
 def scrub(value, key=""):
+    """Keep only typed diagnostic fields. Unknown keys and their children are private."""
     if isinstance(value, dict):
-        return {k: (redacted(v) if SECRET_KEYS.search(k) and not isinstance(v, (dict, list))
-                    else scrub(v, k)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [scrub(v, key) for v in value]
-    if isinstance(value, str):
-        return SECRET_VALUES.sub(lambda m: redacted(m.group(0)), value)
-    return value
+        return {k.lower(): scrub(v, k.lower()) for k, v in value.items()
+                if k.lower() in PLATFORM and type(v) in (str, int)}
+    if key in PLATFORM:
+        if type(value) is int and 0 <= value <= 1_000_000:
+            return value
+        if isinstance(value, str) and (value.lower() in ENUM or
+                (key.endswith("version") and re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,5}){1,3}", value))):
+            return value
+    return REDACTED
+
+
+def safe_url(url):
+    """Retain the origin only. Paths, userinfo, queries and fragments may contain IDs."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        if not host or parts.scheme not in ("http", "https"):
+            return REDACTED
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{parts.scheme}://{host}" + (f":{parts.port}" if parts.port else "")
+    except ValueError:
+        return REDACTED
+
+
+def body_of(raw):
+    if not raw:
+        return None
+    if len(raw) > MAX_BODY:
+        return REDACTED
+    try:
+        return scrub(json.loads(raw))
+    except (ValueError, RecursionError):
+        return REDACTED
 
 
 def header(name, value):
-    if name.lower() in SECRET_HEADERS:
-        return redacted(value)
-    if name.lower() in DECODED_HEADERS:
+    if name.lower() == "content-type":
+        mime = value.partition(";")[0].strip().lower()
+        if mime in ("application/json", "application/x-www-form-urlencoded", "text/plain",
+                    "application/octet-stream", "multipart/form-data", "text/html"):
+            return mime
+    if name.lower() == "x-riot-clientplatform" and len(value) <= MAX_BODY:
         try:
-            return {"decoded": scrub(json.loads(base64.b64decode(value + "=" * (-len(value) % 4))))}
-        except (ValueError, binascii.Error):
+            return {"decoded": body_of(base64.b64decode(value + "=" * (-len(value) % 4), validate=True))}
+        except ValueError:
             pass
-    return scrub(value)
+    return REDACTED
+
+
+def safe_headers(headers):
+    return {k.lower(): header(k, v) for k, v in headers.items()
+            if k.lower() in ("content-type", "x-riot-clientplatform")}
+
+
+def safe_method(method):
+    return method if method in {"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"} else "OTHER"

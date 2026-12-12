@@ -32,6 +32,11 @@ WINDOW_CLOSE_QUIT_SECONDS = 25
 STARTUP_GRACE_SECONDS = 60
 DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
                "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_TYPE", "PULSE_SERVER")
+AUDIT_ENV = frozenset("""
+    http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY RCLOL_KEEP_HOST_ENV
+    RCLOL_NETNS_HOOK LEAGUE_AUDIT_WG_CONF LEAGUE_AUDIT_WG_PORT LEAGUE_AUDIT_PASTA_PID
+    LEAGUE_AUDIT_NETNS_PID LEAGUE_AUDIT_PCAP SSLKEYLOGFILE PASTA WG
+""".split())
 REGIONS = ("euw", "eune", "na", "br", "kr", "jp", "la1", "la2", "oc1", "ru", "tr")
 
 
@@ -250,7 +255,7 @@ class Manager:
                 "client_installed": self.client_installed(), "prefix": str(self.prefix),
                 "region": self.region, "gpu": self.gpu}
 
-    def start(self):
+    def start(self, audit_env=()):
         if not self.package_ready():
             raise Error("Runtime is not built and validated. Run: league-linux prepare")
         if not self.client_installed():
@@ -260,19 +265,27 @@ class Manager:
             raise Error("User service is missing. Run: league-linux install")
         self.ensure_home()
         lines = []
-        for key in DISPLAY_ENV:
-            if key in os.environ:
-                value = os.environ[key]
-                if "\n" in value or "\r" in value or "\0" in value:
-                    raise Error(f"Invalid {key} value")
-                lines.append(f'{key}="{value.replace(chr(92), chr(92)*2).replace(chr(34), chr(92)+chr(34))}"')
+        values = {key: os.environ[key] for key in DISPLAY_ENV if key in os.environ}
+        for assignment in audit_env:
+            key, sep, value = assignment.partition("=")
+            if not sep or key not in AUDIT_ENV:
+                raise Error("Unsupported audit environment setting")
+            values[key] = value
+        for key, value in values.items():
+            if "\n" in value or "\r" in value or "\0" in value:
+                raise Error(f"Invalid {key} value")
+            lines.append(f'{key}="{value.replace(chr(92), chr(92)*2).replace(chr(34), chr(92)+chr(34))}"')
         target = self.home / "session.env"
         temporary = self.home / "session.env.tmp"
         temporary.write_text("\n".join(lines) + "\n")
         temporary.chmod(0o600)
         temporary.replace(target)
-        self.run(["systemctl", "--user", "reset-failed", UNIT], capture=True, check=False)
-        self.run(["systemctl", "--user", "start", UNIT], capture=True)
+        try:
+            self.run(["systemctl", "--user", "reset-failed", UNIT], capture=True, check=False)
+            self.run(["systemctl", "--user", "start", UNIT], capture=True)
+        finally:
+            if audit_env:
+                target.unlink(missing_ok=True)
         print("Session start requested. Check status and logs for runtime/client errors.")
 
     def audit_active(self):
@@ -356,8 +369,7 @@ class Manager:
             threading.Thread(target=watch_windows, daemon=True).start()
             result = child.wait()
             # A requested stop (signal, or a user-closed window via the watcher) is a
-            # clean exit even when the backend returns non-zero on shutdown (see also
-            # SuccessExitStatus in the unit).
+            # clean exit. Preserve unexpected errors on unrequested termination.
             return 0 if interrupted else result
 
     def configure(self, region=None, gpu=None, jobs=None):
@@ -638,6 +650,7 @@ def main(argv=None):
         sub.add_parser(name)
     for name in ("status", "doctor"):
         sub.add_parser(name).add_argument("--json", action="store_true")
+    sub.add_parser("_audit-start").add_argument("settings", nargs="+")
     identity = sub.add_parser("identity")
     identity.add_argument("--show-host", action="store_true",
                           help="let applications see /proc, the host root, Linux interface names and host variables")
@@ -663,6 +676,8 @@ def main(argv=None):
                 manager.provision_identity(args.show_host, args.host_cpuid)
         elif args.command == "start":
             manager.start()
+        elif args.command == "_audit-start":
+            manager.start(args.settings)
         elif args.command == "play":
             # The desktop entry has no terminal: report the outcome as a notification.
             try:

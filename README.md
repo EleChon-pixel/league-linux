@@ -206,12 +206,15 @@ installed. Runtimes older than this support only a proxy mode
 A dedicated CA is trusted in the guest only for the run (System keychain plus admin
 trust settings, so both the Riot Client and Chromium accept it) and removed
 afterwards. Hosts that refuse it are pinned: they are listed, and later connections
-to them pass through untouched so login and chat keep working. Credentials, tokens and
-account names are redacted before anything is written to
-`~/.local/share/league-linux/audit/telemetry-*.jsonl`. The summary at the end lists
-contacted hosts, endpoints, DNS lookups, non-HTTP connections (endpoints only), the
-machine identity fields that were sent, any Linux/Darling/host-hardware telltales, and
-connections that did not go through mitmproxy.
+to them pass through untouched so login and chat keep working. Audit JSONL under `~/.local/share/league-linux/audit/` retains HTTP origins,
+methods, status, sizes and selected platform fields. URL paths, queries, arbitrary
+headers, free text, form data, binary previews and oversized bodies are omitted.
+**Treat logs as private.** Hostnames, DNS and connection metadata can still identify
+activity. Older logs may contain credentials. Review them locally before sharing.
+
+Audit settings are scoped to this service. If certificate cleanup fails, the
+script reports the certificate fingerprint and exits with an error. Review guest
+trust before starting another session. A power loss or SIGKILL can prevent cleanup.
 
 While it records, use the client itself (log in, start a practice game). The audit
 starts the session; "Play League" in the application menu leaves a recorded session

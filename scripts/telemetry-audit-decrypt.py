@@ -11,29 +11,24 @@ decodes the HTTP/1.1 and HTTP/2 requests of those connections. They are written 
 <out.jsonl> in the format of telemetry_audit_addon.py, marked "via": "keylog", with the
 same redaction. Hosts mitmproxy already decoded (from <mitm.jsonl>) are skipped.
 
-Decrypted connections that do not carry HTTP (chat) get one record with the start of
-what the client sent. Connections whose keys were not logged (a TLS library that ignores
+Non-HTTP records contain no payload previews. Connections whose keys were not logged (a TLS library that ignores
 SSLKEYLOGFILE) are listed as "undecrypted".
 """
 import collections
-import gzip
 import json
 import os
-import re
 import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from audit_scrub import MAX_BODY, header, redacted, scrub  # noqa: E402
+from audit_scrub import body_of, safe_headers, safe_method, safe_url  # noqa: E402
 
 TSHARK = os.environ.get("TSHARK", "tshark")
 MAX_STREAM_BYTES = 256 * 1024
 RAW_PREVIEW = 4096
 FOLLOW_BATCH = 100
-OPAQUE = re.compile(r"[A-Za-z0-9+/_=-]{40,}")
-PRINTABLE = re.compile(rb"[\x20-\x7e]{6,}")
 
 
 def tshark(pcap, keys, *args):
@@ -78,37 +73,14 @@ def from_hex(value):
         return value.encode("utf-8", "replace")
 
 
-def body_of(raw, headers):
-    if not raw:
-        return None
-    if headers.get("content-encoding", "").lower() == "gzip":
-        try:
-            raw = gzip.decompress(raw)
-        except (OSError, EOFError):
-            pass
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        strings = [scrub(OPAQUE.sub(lambda m: redacted(m.group(0)), s.decode()))
-                   for s in PRINTABLE.findall(raw[:MAX_BODY])]
-        return {"binary_bytes": len(raw), "content_type": headers.get("content-type", "?"),
-                "strings": strings[:400]}
-    if len(text) > MAX_BODY:
-        return "<%d chars; first %d follow> " % (len(text), MAX_BODY) + scrub(text[:MAX_BODY])
-    try:
-        return scrub(json.loads(text))
-    except ValueError:
-        return scrub(text)
-
-
 def record(when, method, url, headers, raw):
     return {
         "time": time.strftime("%H:%M:%S", time.localtime(float(when))),
         "via": "keylog",
-        "method": method,
-        "url": scrub(url),
-        "request_headers": {k: header(k, v) for k, v in headers.items()},
-        "request_body": body_of(raw, headers),
+        "method": safe_method(method),
+        "url": safe_url(url),
+        "request_headers": safe_headers(headers),
+        "request_body": body_of(raw),
     }
 
 
@@ -243,9 +215,7 @@ def main(pcap, keys, out, mitm_log=None):
             raw_hosts[host] += 1
             if raw_hosts[host] > 3:
                 continue
-            text = "".join(chr(b) if 32 <= b < 127 or b in (10, 13) else "." for b in data)
-            write({"via": "keylog", "tcp": host,
-                   "client_start": scrub(OPAQUE.sub(lambda m: redacted(m.group(0)), text))})
+            write({"via": "keylog", "tcp": host, "client_start": "<omitted>"})
         for host, count in unread.items():
             if host not in already:
                 write({"via": "keylog", "undecrypted": host, "connections": count})

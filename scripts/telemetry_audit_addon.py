@@ -1,9 +1,7 @@
 """mitmproxy addon: record what the Riot/League clients send, with credentials redacted.
 
-Every request becomes one JSON line in $LEAGUE_AUDIT_LOG (default ./telemetry-audit.jsonl):
-time, method, URL, request headers and body, response status and size. Authorization,
-cookies and token/password fields are replaced by a length marker before anything is
-written, so the log can be read and shared without exposing the account. The log file is
+Record origins and selected diagnostic fields only. Treat logs as private.
+The log file is
 created with mode 0600. TLS failures are recorded too: a host the client refuses to talk
 through the proxy is pinned or uses its own trust store. Later connections to such a host
 are passed through untouched, so pinned services (login, chat) keep working; they are
@@ -20,24 +18,7 @@ import time
 from mitmproxy import dns, http, tcp, tls
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from audit_scrub import MAX_BODY, header, scrub  # noqa: E402
-
-
-def body(message):
-    if not message.raw_content:
-        return None
-    try:
-        text = message.get_text(strict=False)
-    except ValueError:
-        text = None
-    if text is None:
-        return "<%d bytes binary %s>" % (len(message.raw_content), message.headers.get("content-type", "?"))
-    if len(text) > MAX_BODY:
-        return "<%d chars; first %d follow> " % (len(text), MAX_BODY) + scrub(text[:MAX_BODY])
-    try:
-        return scrub(json.loads(text))
-    except ValueError:
-        return scrub(text)
+from audit_scrub import body_of, header, safe_headers, safe_method, safe_url  # noqa: E402
 
 
 class TelemetryAudit:
@@ -54,18 +35,18 @@ class TelemetryAudit:
         request = flow.request
         self.write({
             "time": time.strftime("%H:%M:%S", time.localtime(request.timestamp_start)),
-            "method": request.method,
-            "url": scrub(request.pretty_url),
-            "request_headers": {k: header(k, v) for k, v in request.headers.items()},
-            "request_body": body(request),
+            "method": safe_method(request.method),
+            "url": safe_url(request.pretty_url),
+            "request_headers": safe_headers(request.headers),
+            "request_body": body_of(request.raw_content),
             "status": flow.response.status_code if flow.response else None,
-            "response_type": flow.response.headers.get("content-type") if flow.response else None,
+            "response_type": header("content-type", flow.response.headers.get("content-type", "")) if flow.response else None,
             "response_bytes": len(flow.response.raw_content or b"") if flow.response else None,
         })
 
     def error(self, flow: http.HTTPFlow):
-        self.write({"time": time.strftime("%H:%M:%S"), "url": scrub(flow.request.pretty_url),
-                    "error": str(flow.error)})
+        self.write({"time": time.strftime("%H:%M:%S"), "url": safe_url(flow.request.pretty_url),
+                    "error": "request failed"})
 
     @staticmethod
     def server_name(context):
@@ -82,7 +63,7 @@ class TelemetryAudit:
         name = self.server_name(data.context)
         self.pinned.add(name)
         self.write({"time": time.strftime("%H:%M:%S"), "tls_rejected_by_client": name,
-                    "error": str(data.conn.error)})
+                    "error": "TLS failure"})
 
     def dns_request(self, flow: dns.DNSFlow):
         self.write({"time": time.strftime("%H:%M:%S"),
