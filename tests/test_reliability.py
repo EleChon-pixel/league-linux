@@ -2,6 +2,8 @@ import os
 import json
 from pathlib import Path
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -46,6 +48,31 @@ class ReliabilityTests(unittest.TestCase):
         with self.manager.audit_lock(), self.assertRaisesRegex(app.Error, "audit"):
             app.Manager(self.home).start()
         self.assertFalse((self.home / "session.env").exists())
+
+    def test_overlapping_starts_identify_busy_launcher(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def run(command, **kwargs):
+            if "start" in command:
+                entered.set()
+                self.assertTrue(release.wait(5))
+
+        unit = self.home / "systemd/user" / app.UNIT
+        unit.parent.mkdir(parents=True)
+        unit.touch()
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home)), \
+                patch.object(app.Manager, "package_ready", return_value=True), \
+                patch.object(app.Manager, "client_installed", return_value=True), \
+                patch.object(app.Manager, "run", side_effect=run), ThreadPoolExecutor(1) as pool:
+            launch = pool.submit(self.manager.start)
+            try:
+                self.assertTrue(entered.wait(5))
+                with self.assertRaisesRegex(app.Error, "session start"):
+                    app.Manager(self.home).start()
+            finally:
+                release.set()
+            launch.result(timeout=5)
+        self.assertTrue((self.home / "session.env").is_file())
 
     def test_invalid_config(self):
         for config in ({"jobs": True}, *({"backend": x} for x in (None, False, [], "bad", "/bad\x00"))):

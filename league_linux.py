@@ -386,8 +386,8 @@ class Manager:
 
     def start(self, audit_env=()):
         # The audit script holds audit.lock for the entire recorded session.
-        with contextlib.nullcontext() if audit_env else self.audit_lock():
-            with self.lock("start.lock", "Another session start is in progress."):
+        with self.lock("start.lock", "Another session start is in progress."):
+            with contextlib.nullcontext() if audit_env else self.audit_lock():
                 self._start(audit_env)
 
     def _start(self, audit_env):

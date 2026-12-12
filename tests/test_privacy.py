@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import subprocess
 import signal
+import runpy
+from types import SimpleNamespace
 import time
 import sys
 import tempfile
@@ -36,6 +38,29 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(scrub.safe_url("https://[bad"), scrub.REDACTED)
         value = base64.b64encode(json.dumps({"platformOS": "macOS", "login": marker}).encode()).decode()
         self.assertEqual(scrub.header("x-riot-clientplatform", value), {"decoded": {"platformos": "macOS"}})
+
+    def test_proxy_writer_excludes_secrets_from_success_and_error_records(self):
+        obj = SimpleNamespace
+        fake = obj(dns=obj(DNSFlow=obj), http=obj(HTTPFlow=obj), tcp=obj(TCPFlow=obj),
+                   tls=obj(ClientHelloData=obj, TlsData=obj))
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "fixture.jsonl"
+            with patch.dict(os.environ, LEAGUE_AUDIT_LOG=str(log)), \
+                    patch.dict(sys.modules, mitmproxy=fake):
+                addon = runpy.run_path(str(ROOT / "scripts/telemetry_audit_addon.py"))["addons"][0]
+            request = obj(timestamp_start=0, method="POST", pretty_url="https://example.invalid/?key=CANARY",
+                          headers={"Authorization": "CANARY", "X-Api-Key": "CANARY"},
+                          raw_content=b'{"platform":"macOS","token":["CANARY"]}')
+            flow = obj(request=request, response=obj(status_code=200, raw_content=b"",
+                       headers={"content-type": "CANARY"}), error="CANARY")
+            with addon.log:
+                addon.response(flow)
+                addon.error(flow)
+            data = log.read_text()
+            self.assertNotIn("CANARY", data)
+            self.assertEqual(len(data.splitlines()), 2)
+            self.assertEqual(json.loads(data.splitlines()[0])["request_body"], {"platform": "macOS"})
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
     def test_offline_writer_uses_same_privacy_contract(self):
         spec = importlib.util.spec_from_file_location("offline", ROOT / "scripts/telemetry-audit-decrypt.py")
