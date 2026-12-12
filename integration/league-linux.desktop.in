@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=League Linux
+Comment=Manage the experimental macOS League compatibility runtime
+Exec="{executable}" gui
+Icon=applications-games
+Terminal=false
+Categories=Game;
+StartupNotify=true

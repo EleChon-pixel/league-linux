@@ -1,0 +1,7 @@
+{
+  "backend": "FAKE; no Darling/Riot/League launched",
+  "start": "passed",
+  "stop": "passed",
+  "exit_status": 0,
+  "unrelated_process": "survived"
+}

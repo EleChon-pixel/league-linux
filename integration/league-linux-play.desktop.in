@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=League of Legends
+Comment=Start the Riot Client in the League Linux runtime
+Exec="{executable}" play
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=League;Riot;LoL;
+Actions=stop;manager;
+
+[Desktop Action stop]
+Name=Stop session
+Exec="{executable}" stop
+
+[Desktop Action manager]
+Name=Open League Linux manager
+Exec="{executable}" gui
