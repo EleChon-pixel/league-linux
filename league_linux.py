@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import shlex
 import time
 import signal
 import subprocess
@@ -21,6 +22,7 @@ import tempfile
 import audit_storage
 
 ROOT = Path(__file__).resolve().parent
+VERSION = "0.2.0"
 UNIT = "league-linux-session.service"
 # Window classes the client and game present (xdotool WM_CLASS). A session with none
 # of these mapped has been closed by the user.
@@ -275,8 +277,48 @@ class Manager:
         return any(p.is_dir() for p in (self.prefix / "Applications/Riot Client.app",
                                       self.prefix / "Users/Shared/Riot Games/Riot Client.app"))
 
+    def pin_package(self, name, package):
+        nix = self.nix()
+        if not nix:
+            raise Error("Install Nix before changing the runtime package.")
+        package = package.resolve()
+        link = self.home / name
+        if link.exists() and not link.is_symlink():
+            raise Error(f"Refusing to overwrite {link}")
+        if package.parent != Path("/nix/store") or not (package / "bin/darling-lol").is_file():
+            raise Error(f"Not an installed Darling Nix package: {package}")
+        self.run([Path(nix).with_name("nix-store"), "--realise", package, "--add-root", link],
+                 capture=True)
+        if not link.is_symlink() or link.resolve() != package:
+            raise Error(f"Nix did not pin the expected runtime at {link}")
+
+    def update_runtime(self):
+        print("Building the rootless runtime. No Riot client or game will be launched.", flush=True)
+        # launchctl refuses group-writable LaunchDaemons directories.
+        self.run(["nice", "-n", "10", self.backend(), "--update"], umask=0o022)
+        print("Validating the runtime…", flush=True)
+        if not self.package_ready():
+            raise Error("Runtime validation failed. Check the build output and retry prepare or rollback.")
+        self.provision_identity()
+
+    def rollback(self):
+        with self.audit_lock(), self.operation():
+            if "backend" in self.config:
+                raise Error("Rollback requires the default Nix backend.")
+            previous = self.home / "package-previous"
+            if not previous.is_symlink() or not previous.exists():
+                raise Error("No saved runtime. A successful prepare followed by a package change is required.")
+            # Keep the saved link until validation succeeds, so a failed rebuild is retryable.
+            self.pin_package("package", previous)
+            self.update_runtime()
+            previous.unlink()
+            print("Previous runtime restored and validated.")
+
     def prepare(self):
-        with self.operation():
+        with self.audit_lock(), self.operation():
+            print("Checking build prerequisites and the pinned checkout…", flush=True)
+            if "backend" in self.config:
+                raise Error("Prepare requires the default Nix backend. Remove the backend override first.")
             missing = [c for c in self.dependency_checks() if not c["ok"]]
             if missing:
                 raise Error("Build prerequisites missing:\n" + "\n".join(
@@ -290,18 +332,21 @@ class Manager:
                              capture=True).stdout.strip()
             if head != pin["revision"] or dirty:
                 raise Error("Upstream checkout differs from upstream.lock.json or has local changes; build refused.")
+            print("Building the pinned Nix package…", flush=True)
+            current = self.home / "package"
+            candidate = self.home / "package-candidate"
+            if candidate.exists() and not candidate.is_symlink():
+                raise Error(f"Refusing to overwrite {candidate}")
             self.run([self.nix(), "--extra-experimental-features", "nix-command flakes", "build",
                       f"path:{source}#default", "--no-update-lock-file", "--no-write-lock-file",
-                      "--out-link", self.home / "package", "--max-jobs", str(self.jobs),
+                      "--out-link", candidate, "--max-jobs", str(self.jobs),
                       "--cores", str(self.jobs), "--option", "http-connections", "2",
                       "--option", "http2", "false", "--option", "download-attempts", "8"])
-            print("Building the rootless runtime. No Riot client or game will be launched.", flush=True)
-            # launchctl refuses group-writable LaunchDaemons directories. Do not
-            # inherit a desktop shell's common 0002 umask into runtime installation.
-            self.run(["nice", "-n", "10", self.backend(), "--update"], umask=0o022)
-            if not self.package_ready():
-                raise Error("Build finished but upstream runtime validation did not pass.")
-            self.provision_identity()
+            if current.is_symlink() and current.resolve() != candidate.resolve() and self.package_ready():
+                self.pin_package("package-previous", current)
+            self.pin_package("package", candidate)
+            candidate.unlink()
+            self.update_runtime()
             print("Runtime built and validated. Next: league-linux install-client")
 
     def provision_identity(self, show_host=False, host_cpuid=False):
@@ -494,30 +539,50 @@ def unit_text(manager):
         home=systemd_quote(manager.home), env_file=env_file, command=command)
 
 
-def install(manager):
-    manager.ensure_home()
+def integration_files(manager):
     config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
-    unit = config / "systemd/user" / UNIT
-    desktop = data / "applications/league-linux.desktop"
     binary = Path.home() / ".local/bin/league-linux"
-    for path in (unit, desktop, binary):
-        path.parent.mkdir(parents=True, exist_ok=True)
-    import shlex
     command = shlex.join([sys.executable, str(ROOT / "league_linux.py")])
     wrapper = (ROOT / "integration/league-linux.in").read_text().format(command=command)
     entries = desktop_entries(binary)
-    unit.write_text(unit_text(manager))
-    binary.write_text(wrapper)
-    binary.chmod(0o755)
-    desktop.write_text(entries["manager"])
-    play = data / "applications/league-linux-play.desktop"
-    play.write_text(entries["play"])
-    quit_entry = data / "applications/league-linux-quit.desktop"
-    quit_entry.write_text(entries["quit"])
+    return {
+        config / "systemd/user" / UNIT: (unit_text(manager), 0o644),
+        binary: (wrapper, 0o755),
+        data / "applications/league-linux.desktop": (entries["manager"], 0o644),
+        data / "applications/league-linux-play.desktop": (entries["play"], 0o644),
+        data / "applications/league-linux-quit.desktop": (entries["quit"], 0o644),
+    }
+
+
+def install(manager):
+    manager.ensure_home()
+    files = integration_files(manager)
+    for path in files:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise Error(f"Refusing to overwrite {path}")
+    for path, (text, mode) in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_private(path, text)
+        path.chmod(mode)
+        print(f"Installed {path}")
     manager.run(["systemctl", "--user", "daemon-reload"], capture=True)
-    print(f"Installed {binary}\nDesktop entries: {desktop}, {play}, {quit_entry}\nUser service: {unit}\n"
-          "No login autostart enabled.")
+    print("No login autostart enabled.")
+
+
+def uninstall(manager):
+    with manager.audit_lock(), manager.operation():
+        files = integration_files(manager)
+        for path, (expected, _) in files.items():
+            if path.is_symlink() or (path.exists() and
+                    (not path.is_file() or path.read_bytes() != expected.encode())):
+                raise Error(f"Modified or foreign file. Review {path} before uninstalling.")
+        if manager.status()["service"].get("ActiveState") not in ("inactive", "failed"):
+            raise Error("Stop the session with league-linux stop before uninstalling.")
+        for path in files:
+            path.unlink(missing_ok=True)
+        manager.run(["systemctl", "--user", "daemon-reload"], capture=True)
+        print(f"Removed launcher integration. All runtime and game data preserved at {manager.home}")
 
 
 def desktop_entries(binary):
@@ -608,6 +673,24 @@ def terminal(command):
     raise Error(f"No terminal found. Run league-linux {command} in your terminal.")
 
 
+def build_with_progress(command, report):
+    # A private anonymous file lets the build finish even if the GUI is closed.
+    with tempfile.TemporaryFile() as output:
+        with subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
+                              stdin=subprocess.DEVNULL, start_new_session=True) as child:
+            while True:
+                result = child.poll()
+                offset = max(0, os.fstat(output.fileno()).st_size - 8192)
+                tail = os.pread(output.fileno(), 8192, offset).decode(errors="replace")
+                if result is not None:
+                    if result:
+                        return (f"Build failed (exit {result}). Check setup and the last messages below, "
+                                "then retry Build runtime.\n" + tail)
+                    return "Build completed. You can now install the Riot client.\n" + tail
+                report(tail)
+                time.sleep(.5)
+
+
 def gui(manager, on_ready=None):
     try:
         import gi
@@ -644,6 +727,9 @@ def gui(manager, on_ready=None):
             box.append(notice)
             self.status_label = Gtk.Label(label="Checking setup…", xalign=0)
             box.append(self.status_label)
+            self.progress = Gtk.ProgressBar()
+            self.progress.set_visible(False)
+            box.append(self.progress)
             row = Gtk.Box(spacing=8)
             self.buttons = []
             for label, action in (("Start", "start"), ("Stop", "stop"), ("Check setup", "doctor"), ("Logs", "logs")):
@@ -655,7 +741,11 @@ def gui(manager, on_ready=None):
             setup = Gtk.Box(spacing=8)
             for label, action in (("Build runtime", "prepare"), ("Install Riot client", "install-client")):
                 button = Gtk.Button(label=label)
-                button.connect("clicked", lambda _button, a=action: self.open_terminal(a))
+                if action == "prepare":
+                    button.connect("clicked", lambda _button: self.action("prepare"))
+                else:
+                    button.connect("clicked", lambda _button: self.open_terminal("install-client"))
+                self.buttons.append(button)
                 setup.append(button)
             box.append(setup)
             options = Gtk.Box(spacing=8)
@@ -673,6 +763,7 @@ def gui(manager, on_ready=None):
                 self.action("configure", ["--region", REGIONS[region.get_selected()],
                                           "--gpu", gpu_values[gpu.get_selected()]])
             save.connect("clicked", save_settings)
+            self.buttons.append(save)
             options.append(save)
             box.append(options)
             scroll = Gtk.ScrolledWindow(vexpand=True)
@@ -688,21 +779,32 @@ def gui(manager, on_ready=None):
             if on_ready:
                 GLib.timeout_add(2500, lambda: on_ready(self, window))
 
-        def show_result(self, text):
+        def show_progress(self, text):
+            self.progress.pulse()
+            buf = self.output.get_buffer()
+            buf.set_text(text)
+            self.output.scroll_to_iter(buf.get_end_iter(), 0, False, 0, 0)
+            return False
+
+        def show_result(self, text, status):
+            self.progress.set_visible(False)
+            self.status_label.set_text(status)
             self.output.get_buffer().set_text(text)
             self.busy = False
             for button in self.buttons:
                 button.set_sensitive(True)
+            return False
+
+        def session_status(self):
             try:
                 current = Manager().status()
                 state = current["service"].get("ActiveState", "unknown")
                 if state == "inactive" and current["operation_active"]:
                     state = "setup/build running"
-                self.status_label.set_text(f"Session: {state} · Riot client: " +
+                return (f"Session: {state} · Riot client: " +
                                            ("installed" if current["client_installed"] else "not installed"))
-            except Error as e:
-                self.status_label.set_text(str(e))
-            return False
+            except (Error, OSError) as e:
+                return str(e)
 
         def action(self, action, args=()):
             if self.busy:
@@ -710,29 +812,39 @@ def gui(manager, on_ready=None):
             self.busy = True
             for button in self.buttons:
                 button.set_sensitive(False)
+            if action == "prepare":
+                self.status_label.set_text("Building runtime… Closing the window leaves the build running.")
+                self.progress.set_visible(True)
             def work():
+                command = [sys.executable, "-u", str(ROOT / "league_linux.py"), action, *args]
                 try:
-                    result = subprocess.run([sys.executable, str(ROOT / "league_linux.py"), action, *args],
-                                            capture_output=True, text=True, timeout=120)
-                    text = result.stdout + result.stderr
+                    if action == "prepare":
+                        text = build_with_progress(command, lambda line: GLib.idle_add(self.show_progress, line))
+                    else:
+                        result = subprocess.run(command, capture_output=True, text=True, timeout=120,
+                                                errors="replace")
+                        text = result.stdout + result.stderr
+                        if result.returncode and action == "doctor":
+                            text = "Resolve MISSING items below. Optional tools can be skipped.\n" + text
                 except (OSError, subprocess.TimeoutExpired) as e:
-                    text = str(e)
-                GLib.idle_add(self.show_result, text)
+                    text = f"Could not run {action}. Try league-linux {action} in a terminal.\n{e}"
+                GLib.idle_add(self.show_result, text, self.session_status())
             threading.Thread(target=work, daemon=True).start()
 
         def open_terminal(self, action):
             try:
                 terminal(action)
-            except Error as e:
-                self.show_result(str(e))
+            except (Error, OSError) as e:
+                self.show_result(str(e), "Could not open a terminal.")
 
     return Application().run([])
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"league-linux {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("install", "prepare", "install-client", "start", "play", "stop", "quit", "gui",
+    for name in ("install", "uninstall", "rollback", "prepare", "install-client", "start", "play", "stop", "quit", "gui",
                  "_session", "_stop-backend"):
         sub.add_parser(name)
     for name in ("status", "doctor"):
@@ -758,6 +870,10 @@ def main(argv=None):
         manager = Manager()
         if args.command == "install":
             install(manager)
+        elif args.command == "uninstall":
+            uninstall(manager)
+        elif args.command == "rollback":
+            manager.rollback()
         elif args.command == "prepare":
             manager.prepare()
         elif args.command == "install-client":

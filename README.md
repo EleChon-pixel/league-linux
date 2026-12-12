@@ -17,6 +17,8 @@ Upstream's own runtime includes platform compatibility code; it has not been
 comprehensively security-audited.
 Not affiliated with or endorsed by Riot Games; see the [disclaimer](#disclaimer).
 
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
 ## Local launcher
 
 Requires Python 3.10+, GTK 4 Python bindings for the window, and a systemd user
@@ -26,6 +28,10 @@ session. On Pop!_OS, the existing system Python supplies GTK.
 python3 league_linux.py install
 ~/.local/bin/league-linux gui
 ```
+
+After updating the checkout, rerun `python3 league_linux.py install` with the
+session stopped to refresh the service and desktop files. Check the launcher
+version with `league-linux --version`.
 
 The application menu has three entries: **League of Legends** starts the session
 in one click, or brings the Riot Client back to the front if it is already
@@ -81,6 +87,20 @@ Completed Nix downloads and compilation files are reused on a retry. Upstream
 stages its initial source fetch in a temporary checkout, so a failed first fetch
 may need to download those sources again. Re-run after fixing the reported error.
 Do not run the launcher or build as root.
+
+The manager's **Build runtime** button shows the current stage and recent
+output. Closing the window leaves the build running. The CLI prints the same
+stages. Long builds can spend substantial time in a single stage.
+
+### Roll back a runtime update
+
+When a build selects a different package, the launcher keeps the previous
+validated Nix package rooted at `package-previous`. Stop the session and run
+`league-linux rollback` to select that package and rebuild and validate its
+runtime. This can take as long as a build. On failure the saved link remains
+for a retry. The command consumes the restore point after successful validation.
+It cannot undo prefix changes, client updates or saved data changes. Keep
+separate backups for those. Custom backends do not support package management.
 
 Runtime builds use a `022` umask because macOS `launchctl` refuses group-writable
 `LaunchDaemons` directories. An older prefix created with a `002` umask may
@@ -311,11 +331,12 @@ from November 6 ran guest commands. Neither report tests the current pin.
 
 ## Remove the local integration
 
-Stop the session, then remove the generated user service, the desktop entries
-(`league-linux.desktop`, `league-linux-play.desktop`, `league-linux-quit.desktop`) and
-`~/.local/bin/league-linux`, and run `systemctl --user daemon-reload`.
-Runtime data and the checkout are intentionally preserved for manual removal.
-Nix installation/removal is separate and follows its official documentation.
+With the session stopped, run `league-linux uninstall` from the account that
+installed it. This removes the three desktop entries, user service and CLI
+wrapper, then reloads systemd. It refuses to delete modified files. Use the
+original checkout and Python interpreter if a path differs. The runtime,
+prefix, saved games, diagnostic records, Nix installation and checkout remain
+in place.
 
 ## Disclaimer
 
