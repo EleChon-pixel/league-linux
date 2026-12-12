@@ -28,7 +28,7 @@ set -euo pipefail
 umask 077
 
 home=${LEAGUE_LINUX_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/league-linux}
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)
 launcher=${LEAGUE_LINUX_BIN:-$HOME/.local/bin/league-linux}
 mitmdump=${MITMDUMP:-$(command -v mitmdump || echo "$HOME/.local/bin/mitmdump")}
 port=${LEAGUE_AUDIT_PORT:-18080}
@@ -37,7 +37,7 @@ duration=${1:-}
 [[ -z "$duration" || "$duration" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "Expected positive seconds" >&2; exit 2; }
 audit="$home/audit"
 confdir="$audit/mitmproxy"
-log="$audit/telemetry-$(date +%Y%m%d-%H%M%S).jsonl"
+log="$audit/telemetry-$(date +%Y%m%d-%H%M%S)-$$.jsonl"
 connections="${log%.jsonl}.connections.tsv"
 pcap="${log%.jsonl}.pcap"
 keys="${log%.jsonl}.tls-keys.log"
@@ -55,8 +55,24 @@ proxy_vars="http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY RCLO
 
 
 [ -x "$mitmdump" ] || { echo "mitmdump not found; install mitmproxy (uv tool install --python 3.12 mitmproxy)" >&2; exit 1; }
+mkdir -p "$home"
+exec 9>"$home/audit.lock"
+flock -n 9 || { echo "Another audit, cleanup or launch is active." >&2; exit 1; }
+[ ! -L "$audit" ] || { echo "Refusing a linked audit directory" >&2; exit 1; }
 mkdir -p "$confdir"
 chmod 700 "$audit" "$confdir"
+
+budget=${LEAGUE_AUDIT_MAX_MIB:-512}
+[[ "$budget" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "Expected a positive MiB budget" >&2; exit 2; }
+check_budget() {
+  local usage
+  usage=$(du -sb -- "$audit") || return 1
+  if (( ${usage%%[[:space:]]*} >= budget * 1024 * 1024 )); then
+    echo "Audit storage budget reached. Review league-linux audit-clean before retrying." >&2
+    return 1
+  fi
+}
+check_budget
 
 mode=${LEAGUE_AUDIT_MODE:-}
 if [ -z "$mode" ]; then
@@ -150,8 +166,13 @@ cleanup() {
   if [ -n "${session_requested:-}" ]; then
     "$launcher" stop >/dev/null 2>&1 || failed=1
   fi
-  [ -s "$pasta_pid" ] && kill "$(cat "$pasta_pid")" 2>/dev/null
-  rm -f "$pasta_pid" "$netns_pid"
+  if [ -n "${session_requested:-}" ]; then
+    if [ -s "$pasta_pid" ]; then
+      pid=$(cat "$pasta_pid")
+      [[ "$pid" =~ ^[1-9][0-9]+$ ]] && kill "$pid" 2>/dev/null
+    fi
+    rm -f "$pasta_pid" "$netns_pid"
+  fi
   [ -n "${mitm_pid:-}" ] && kill "$mitm_pid" 2>/dev/null && wait "$mitm_pid" 2>/dev/null
   echo "Removing the audit CA from the guest..."
   if [ -n "${trust_attempted:-}" ]; then
@@ -172,9 +193,11 @@ cleanup() {
   logs=("$log")
   if [ -s "$pcap" ] && [ -s "$keys" ]; then
     echo "Reading the pinned hosts with the clients' TLS keys..."
-    if python3 "$here/telemetry-audit-decrypt.py" "$pcap" "$keys" "$decrypted" "$log"; then
+    if check_budget && python3 "$here/telemetry-audit-decrypt.py" "$pcap" "$keys" "$decrypted" "$log"; then
       logs+=("$decrypted")
       echo "Log: $decrypted"
+    else
+      failed=1
     fi
   fi
   if [ "${LEAGUE_AUDIT_KEEP_CAPTURE:-0}" = 1 ]; then
@@ -184,7 +207,7 @@ cleanup() {
   fi
   echo "Log: $log"
   [ -f "$connections" ] && chmod 600 "$connections"
-  if [ -s "$log" ]; then
+  if [ -s "$log" ] && [ -f "$connections" ]; then
     python3 "$here/telemetry-audit-summary.py" "${logs[@]}" "$connections" || failed=1
   fi
   if [ "$status" = 0 ]; then status=$failed; fi
@@ -265,6 +288,7 @@ echo "Recording ($mode mode) to $log. Use the client (log in, open the store, st
 deadline=$(( $(date +%s) + ${duration:-0} ))
 while kill -0 "$mitm_pid" 2>/dev/null; do
   sleep 2 & wait $!
+  check_budget || exit 1
   case $(systemctl --user is-active "$unit" 2>/dev/null) in
     active|activating|reloading) ;;
     *) echo "The session ended."; break;;

@@ -16,6 +16,9 @@ import signal
 import subprocess
 import sys
 import threading
+import tempfile
+
+import audit_storage
 
 ROOT = Path(__file__).resolve().parent
 UNIT = "league-linux-session.service"
@@ -50,6 +53,31 @@ class Error(Exception):
     pass
 
 
+def drm_devices(root=Path("/sys/class/drm")):
+    devices = {}
+    for card in sorted(root.glob("card[0-9]*")):
+        if not re.fullmatch(r"card[0-9]+", card.name):
+            continue
+        try:
+            vendor, device = (int((card / "device" / key).read_text().strip(), 16)
+                              for key in ("vendor", "device"))
+        except (ValueError, OSError):
+            continue
+        devices[card.name] = f"{vendor:04x}:{device:04x}"
+    return devices
+
+
+def atomic_private(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(text)
+            handle.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
 class Manager:
     def __init__(self, home=None):
         self.home = Path(home or os.environ.get("LEAGUE_LINUX_HOME") or
@@ -71,8 +99,14 @@ class Manager:
         if self.gpu not in ("auto", "nvidia", "intel"):
             raise Error("gpu must be auto, intel or nvidia")
         self.jobs = self.config.get("jobs", 2)
-        if not isinstance(self.jobs, int) or not 1 <= self.jobs <= 32:
+        if type(self.jobs) is not int or not 1 <= self.jobs <= 32:
             raise Error("jobs must be an integer between 1 and 32")
+
+        if "backend" in self.config:
+            path = self.config["backend"]
+            if (not isinstance(path, str) or any(c in path for c in "\r\n\0")
+                    or not Path(path).is_absolute()):
+                raise Error("backend must be an absolute executable path")
 
     def ensure_home(self):
         self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -100,18 +134,41 @@ class Manager:
             env.update(__NV_PRIME_RENDER_OFFLOAD="1", __GLX_VENDOR_LIBRARY_NAME="nvidia",
                        __VK_LAYER_NV_optimus="NVIDIA_only")
         elif self.gpu == "intel":
-            env["MESA_VK_DEVICE_SELECT"] = "8086:46a6!"
+            intel = next((pci for pci in drm_devices().values() if pci.startswith("8086:")), None)
+            if intel:
+                env["MESA_VK_DEVICE_SELECT"] = intel + "!"
         return env
 
     @contextlib.contextmanager
-    def operation(self):
+    def lock(self, name, message):
         self.ensure_home()
-        with (self.home / "operation.lock").open("a") as lock:
+        with (self.home / name).open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
-                raise Error("Another build, installer or managed session is active.") from e
+                raise Error(message) from e
             yield
+
+    def operation(self):
+        return self.lock("operation.lock", "Another build, installer or managed session is active.")
+
+    def audit_lock(self):
+        return self.lock("audit.lock", "Another audit or audit cleanup is active.")
+
+    def clean_audits(self, days, max_mib, apply=False):
+        with self.audit_lock():
+            try:
+                files = list(audit_storage.plan(self.home / "audit", days, max_mib))
+            except ValueError as exc:
+                raise Error(str(exc)) from exc
+            for path, size in files:
+                print(f"{path.name} ({size} bytes)")
+                if apply:
+                    path.unlink()
+            print(f"{'Removed' if apply else 'Would remove'} {len(files)} files "
+                  f"({sum(size for _, size in files) / 1024**2:.2f} MiB)")
+            if not apply:
+                print("Preview only. Add --apply to remove these files.")
 
     def operation_active(self):
         try:
@@ -171,6 +228,33 @@ class Manager:
             location = location.parent
         free = shutil.disk_usage(location).free / 1024**3
         add("disk", free >= 60, f"{free:.1f} GiB free; allow 60 GiB for build plus game")
+        return checks
+
+    def desktop_checks(self):
+        checks = []
+        def check(name, ok, detail, optional=True):
+            checks.append(dict(name=name, ok=bool(ok), detail=detail, optional=optional))
+
+        for tool in ("xdotool", "xwininfo", "pgrep", "notify-send", "journalctl",
+                     "mitmdump", "nsenter", "ip", "ss", "nft", "tcpdump", "flock"):
+            path = shutil.which(tool)
+            check(tool, path, path or f"Optional tool missing: {tool}")
+        check("display", os.environ.get("DISPLAY"), "X11/Xwayland window detection")
+        devices = drm_devices()
+        check("graphics", devices, str(devices) if devices else "No PCI graphics devices found")
+        try:
+            import gi
+            gi.require_version("Gtk", "4.0")
+            from gi.repository import Gtk
+            check("gtk", True, f"GTK {Gtk.get_major_version()}")
+        except (ValueError, ImportError) as exc:
+            check("gtk", False, f"Install GTK 4 Python bindings: {exc}")
+        try:
+            service = self.status()["service"]
+            check("user-service", service.get("LoadState") == "loaded",
+                  service.get("LoadState", "unknown") + " (run league-linux install if missing)", False)
+        except Error as exc:
+            check("user-service", False, str(exc), False)
         return checks
 
     def package_ready(self):
@@ -256,6 +340,14 @@ class Manager:
                 "region": self.region, "gpu": self.gpu}
 
     def start(self, audit_env=()):
+        # The audit script holds audit.lock for the entire recorded session.
+        with contextlib.nullcontext() if audit_env else self.audit_lock():
+            with self.lock("start.lock", "Another session start is in progress."):
+                self._start(audit_env)
+
+    def _start(self, audit_env):
+        if self.gpu == "intel" and not any(p.startswith("8086:") for p in drm_devices().values()):
+            raise Error("Intel GPU unavailable. Run league-linux configure --gpu auto")
         if not self.package_ready():
             raise Error("Runtime is not built and validated. Run: league-linux prepare")
         if not self.client_installed():
@@ -276,10 +368,7 @@ class Manager:
                 raise Error(f"Invalid {key} value")
             lines.append(f'{key}="{value.replace(chr(92), chr(92)*2).replace(chr(34), chr(92)+chr(34))}"')
         target = self.home / "session.env"
-        temporary = self.home / "session.env.tmp"
-        temporary.write_text("\n".join(lines) + "\n")
-        temporary.chmod(0o600)
-        temporary.replace(target)
+        atomic_private(target, "\n".join(lines) + "\n")
         try:
             self.run(["systemctl", "--user", "reset-failed", UNIT], capture=True, check=False)
             self.run(["systemctl", "--user", "start", UNIT], capture=True)
@@ -373,20 +462,18 @@ class Manager:
             return 0 if interrupted else result
 
     def configure(self, region=None, gpu=None, jobs=None):
-        self.ensure_home()
-        if region is not None:
-            self.config["region"] = region
-        if gpu is not None:
-            self.config["gpu"] = gpu
-        if jobs is not None:
-            if not 1 <= jobs <= 32:
-                raise Error("jobs must be between 1 and 32")
-            self.config["jobs"] = jobs
+        if jobs is not None and (type(jobs) is not int or not 1 <= jobs <= 32):
+            raise Error("jobs must be an integer between 1 and 32")
+        if region is not None and region not in REGIONS:
+            raise Error("Invalid region")
+        if gpu is not None and gpu not in ("auto", "intel", "nvidia"):
+            raise Error("Invalid GPU")
         with self.operation():
-            target = self.config_file.with_suffix(".tmp")
-            target.write_text(json.dumps(self.config, indent=2) + "\n")
-            target.chmod(0o600)
-            target.replace(self.config_file)
+            config = Manager(self.home).config
+            config.update({k: v for k, v in dict(region=region, gpu=gpu, jobs=jobs).items()
+                           if v is not None})
+            atomic_private(self.config_file, json.dumps(config, indent=2) + "\n")
+            self.config = config
 
 
 def systemd_quote(value):
@@ -658,6 +745,10 @@ def main(argv=None):
                           help="leave CPUID instructions reporting the host CPU")
     log = sub.add_parser("logs")
     log.add_argument("--follow", action="store_true")
+    clean = sub.add_parser("audit-clean", help="Preview retention cleanup for saved audits")
+    clean.add_argument("--days", type=int, default=audit_storage.DEFAULT_DAYS)
+    clean.add_argument("--max-mib", type=int, default=audit_storage.DEFAULT_MIB)
+    clean.add_argument("--apply", action="store_true", help="Delete only the selected outputs")
     cfg = sub.add_parser("configure")
     cfg.add_argument("--region", choices=REGIONS)
     cfg.add_argument("--gpu", choices=("auto", "nvidia", "intel"))
@@ -722,6 +813,8 @@ def main(argv=None):
             return manager.session()
         elif args.command == "_stop-backend":
             manager.stop_backend()
+        elif args.command == "audit-clean":
+            manager.clean_audits(args.days, args.max_mib, args.apply)
         elif args.command == "configure":
             manager.configure(args.region, args.gpu, args.jobs)
             print("Settings saved.")
@@ -736,7 +829,7 @@ def main(argv=None):
                       f"Riot client: {'installed' if state['client_installed'] else 'not installed'}\n"
                       f"Region: {state['region']} · GPU: {state['gpu']}\nPrefix: {state['prefix']}")
         elif args.command == "doctor":
-            checks = manager.dependency_checks()
+            checks = manager.dependency_checks() + manager.desktop_checks()
             ready = manager.package_ready()
             checks += [{"name": "runtime", "ok": ready, "detail": "Validated" if ready else "Not built/validated"},
                        {"name": "riot-client", "ok": manager.client_installed(),
@@ -745,8 +838,9 @@ def main(argv=None):
                 print(json.dumps({"checks": checks, "prefix": str(manager.prefix)}, indent=2))
             else:
                 for c in checks:
-                    print(f"{'OK     ' if c['ok'] else 'MISSING'} {c['name']}: {c['detail']}")
-            return 0 if all(c["ok"] for c in checks) else 1
+                    label = "OK" if c["ok"] else "OPTIONAL" if c.get("optional") else "MISSING"
+                    print(f"{label:8} {c['name']}: {c['detail']}")
+            return 0 if all(c["ok"] or c.get("optional") for c in checks) else 1
         elif args.command == "logs":
             return manager.run(["journalctl", "--user", "--unit", UNIT, "--no-pager", "-n", "100",
                                 *(["--follow"] if args.follow else [])], check=False).returncode

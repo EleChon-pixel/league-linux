@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import signal
+import time
 import sys
 import tempfile
 import unittest
@@ -82,7 +84,7 @@ class FakeAudit(unittest.TestCase):
         backend.write_text("""#!/bin/sh
 echo "$*" >> "$LEAGUE_LINUX_HOME/events"
 case "$*" in
-  *'.league-audit-ca.sh'*) exit 7;;
+  *'.league-audit-ca.sh'*) sleep "${FAKE_DELAY:-0}"; exit 7;;
   *delete-certificate*) exit "${FAIL_DELETE:-0}";;
 esac
 exit 0
@@ -105,3 +107,26 @@ exit 0
                 self.assertEqual((self.shared / ".league-audit-ca.pem").exists(), fail == "1")
                 self.assertEqual("could not be verified" in result.stderr, fail == "1")
                 self.assertFalse((self.shared / ".league-audit-ca.sh").exists())
+
+    def test_interruption_and_overlapping_audit(self):
+        with subprocess.Popen([self.script], env=dict(self.env, FAKE_DELAY="1"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            events = self.home / "events"
+            for _ in range(100):
+                if events.exists() and ".league-audit-ca.sh" in events.read_text():
+                    break
+                time.sleep(.025)
+            other = subprocess.run([self.script], env=self.env, capture_output=True, timeout=5)
+            self.assertIn(b"Another audit", other.stderr)
+            process.send_signal(signal.SIGTERM)
+            process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 130)
+            self.assertIn("delete-certificate", events.read_text())
+            self.assertFalse((self.shared / ".league-audit-ca.pem").exists())
+
+    def test_budget_refuses_large_directory_before_launch(self):
+        (self.audit / "unrelated").write_bytes(b"x" * 1024**2)
+        result = subprocess.run([self.script], env=dict(self.env, LEAGUE_AUDIT_MAX_MIB="1"),
+                                capture_output=True, timeout=5)
+        self.assertIn(b"budget reached", result.stderr)
+        self.assertFalse((self.home / "events").exists())

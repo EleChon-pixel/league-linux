@@ -62,7 +62,10 @@ The reviewed bootstrap downloads can be found under `.cache/` when prepared
 by the developer; they are not executed by installing this launcher.
 The Ubuntu `nix-bin` 2.18 package is too old for this integration.
 On Pop!_OS/Ubuntu the mapping helpers are provided by `sudo apt-get install uidmap`.
-The doctor checks the prerequisites without starting Darling or Riot.
+The doctor lists build prerequisites, desktop tools, the systemd user unit and
+optional diagnostics without starting Darling or Riot. Missing optional tools do
+not block a build. On a new machine the client and runtime are expected to be
+missing until installed.
 
 ```sh
 python3 league_linux.py doctor
@@ -118,7 +121,8 @@ an absolute path to another rootless Darling launcher, which is used by offline
 integration tests. The default backend is the Nix package built by `prepare`.
 Region defaults to EUNE; change it to your actual account region before launch.
 GPU `auto` leaves selection to the driver; `nvidia` requests PRIME offload.
-The `intel` selector currently targets this laptop's Intel 8086:46a6 GPU.
+The `intel` selector uses the first Intel PCI graphics device discovered in
+`/sys/class/drm`. If none is visible, use `league-linux configure --gpu auto`.
 
 ## Machine identity
 
@@ -243,6 +247,22 @@ What stays unreadable:
 - Game traffic (UDP to the game server) leaves the namespace directly. Riot encrypts it
   with an extra layer beyond the per-match key on the game's command line. Not
   attempted either.
+
+### Audit storage
+
+Only one audit may run at a time. The script checks the audit directory against
+a 512 MiB budget at startup and every two seconds. Set `LEAGUE_AUDIT_MAX_MIB`
+to change this threshold. This is a soft stop. A fast writer or final processing
+can exceed it. When an audit ends, preview completed files older than 14 days
+and additional oldest files above the chosen storage target with
+
+```sh
+league-linux audit-clean --days 14 --max-mib 512
+```
+
+Add `--apply` to remove matching timestamped audit outputs. The command checks
+the selection again at execution time. It skips symlinks, certificate stores,
+other files and game data. No automatic deletion of past runs takes place.
 
 ### What one component asks for
 
