@@ -35,8 +35,8 @@ if '--stop' in sys.argv:
         if time.monotonic() > deadline: raise SystemExit(1)
         time.sleep(.1)
 else:
-    (home / 'pid').write_text(str(os.getpid()))
     (home / 'display').write_text(os.environ.get('DISPLAY', ''))
+    (home / 'pid').write_text(str(os.getpid()))
     print('FAKE backend started; no Riot process', flush=True)
     while not (home / 'stop').exists(): time.sleep(.1)
     print('FAKE backend shut down cleanly', flush=True)
@@ -68,7 +68,18 @@ else:
             assert "ExecMainStatus=0" in result, result
             assert not Path(f"/proc/{backend_pid}").exists(), "Backend remained alive"
             assert unrelated.poll() is None, "Unrelated process was stopped"
-            print(json.dumps({"backend": "FAKE; no Darling/Riot/League launched", "start": "passed",
+            # A failed prerequisite returns 1 from _session. It must surface as failed.
+            state_script.write_text("raise SystemExit(1)\n")
+            subprocess.run(["systemctl", "--user", "start", unit_name], check=False)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                state = subprocess.check_output(["systemctl", "--user", "show", unit_name,
+                    "--property=ActiveState,ExecMainStatus,Result"], text=True)
+                if "ActiveState=failed" in state:
+                    break
+                time.sleep(.1)
+            assert "ActiveState=failed" in state and "ExecMainStatus=1" in state, state
+            print(json.dumps({"failed_start": "reported", "backend": "FAKE; no Darling/Riot/League launched", "start": "passed",
                               "stop": "passed", "exit_status": 0, "unrelated_process": "survived"}, indent=2))
     finally:
         subprocess.run(["systemctl", "--user", "stop", unit_name], capture_output=True)

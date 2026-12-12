@@ -9,9 +9,6 @@ EnvironmentFile=-{env_file}
 ExecStart={command} _session
 ExecStop={command} _stop-backend
 Restart=no
-# The Riot backend returns 1 from its own graceful shutdown, so a normal stop
-# should not leave the unit "failed". (A play restart also does reset-failed.)
-SuccessExitStatus=1
 KillMode=control-group
 TimeoutStopSec=90
 UMask=0077

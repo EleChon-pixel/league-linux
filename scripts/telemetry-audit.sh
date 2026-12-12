@@ -25,17 +25,19 @@
 # Connections that did not go through mitmproxy (sampled from the session's sockets every
 # 2 s; UDP only when connected) go to telemetry-<time>.connections.tsv.
 set -euo pipefail
+umask 077
 
 home=${LEAGUE_LINUX_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/league-linux}
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)
 launcher=${LEAGUE_LINUX_BIN:-$HOME/.local/bin/league-linux}
 mitmdump=${MITMDUMP:-$(command -v mitmdump || echo "$HOME/.local/bin/mitmdump")}
 port=${LEAGUE_AUDIT_PORT:-18080}
 wg_port=${LEAGUE_AUDIT_WG_PORT:-51820}
 duration=${1:-}
+[[ -z "$duration" || "$duration" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "Expected positive seconds" >&2; exit 2; }
 audit="$home/audit"
 confdir="$audit/mitmproxy"
-log="$audit/telemetry-$(date +%Y%m%d-%H%M%S).jsonl"
+log="$audit/telemetry-$(date +%Y%m%d-%H%M%S)-$$.jsonl"
 connections="${log%.jsonl}.connections.tsv"
 pcap="${log%.jsonl}.pcap"
 keys="${log%.jsonl}.tls-keys.log"
@@ -50,11 +52,27 @@ guest_ca=/Users/Shared/.league-audit-ca.pem
 host_ca="$home/prefix$guest_ca"
 proxy="http://127.0.0.1:$port"
 proxy_vars="http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY RCLOL_KEEP_HOST_ENV"
-netns_vars="RCLOL_NETNS_HOOK LEAGUE_AUDIT_WG_CONF LEAGUE_AUDIT_WG_PORT LEAGUE_AUDIT_PASTA_PID LEAGUE_AUDIT_NETNS_PID LEAGUE_AUDIT_PCAP SSLKEYLOGFILE PASTA WG"
+
 
 [ -x "$mitmdump" ] || { echo "mitmdump not found; install mitmproxy (uv tool install --python 3.12 mitmproxy)" >&2; exit 1; }
+mkdir -p "$home"
+exec 9>"$home/audit.lock"
+flock -n 9 || { echo "Another audit, cleanup or launch is active." >&2; exit 1; }
+[ ! -L "$audit" ] || { echo "Refusing a linked audit directory" >&2; exit 1; }
 mkdir -p "$confdir"
 chmod 700 "$audit" "$confdir"
+
+budget=${LEAGUE_AUDIT_MAX_MIB:-512}
+[[ "$budget" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "Expected a positive MiB budget" >&2; exit 2; }
+check_budget() {
+  local usage
+  usage=$(du -sb -- "$audit") || return 1
+  if (( ${usage%%[[:space:]]*} >= budget * 1024 * 1024 )); then
+    echo "Audit storage budget reached. Review league-linux audit-clean before retrying." >&2
+    return 1
+  fi
+}
+check_budget
 
 mode=${LEAGUE_AUDIT_MODE:-}
 if [ -z "$mode" ]; then
@@ -105,26 +123,6 @@ if [ ! -f "$confdir/mitmproxy-ca-cert.pem" ] || { [ "$mode" = transparent ] && [
 fi
 [ -f "$confdir/mitmproxy-ca-cert.pem" ] || { echo "mitmproxy did not create its CA in $confdir" >&2; exit 1; }
 
-"$launcher" stop >/dev/null 2>&1 || true
-install -m 644 "$confdir/mitmproxy-ca-cert.pem" "$host_ca"
-echo "Adding the audit CA to the guest System keychain..."
-# Darling ships no System keychain, so create one. Chromium (the Riot Client UI, the
-# League client UI) trusts a local root only through admin trust settings; the Riot
-# Client's BoringSSL loads every System keychain certificate. Runtimes older than
-# darling-lol's ocspd-less trust settings cannot store them (-2070): then only the
-# keychain copy is added and the Chromium hosts show up as refusing the CA.
-cat > "$home/prefix/Users/Shared/.league-audit-ca.sh" <<EOF_CA
-mkdir -p /Library/Keychains
-[ -f /Library/Keychains/System.keychain ] || security create-keychain -p '' /Library/Keychains/System.keychain
-if security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain $guest_ca 2>/dev/null; then
-  echo "  trusted as an admin root (Chromium and BoringSSL)"
-else
-  echo "  admin trust settings unavailable; keychain only (BoringSSL)"
-fi
-security find-certificate -c mitmproxy /Library/Keychains/System.keychain >/dev/null
-EOF_CA
-guest /bin/bash /Users/Shared/.league-audit-ca.sh || { echo "Could not add the CA to the guest keychain" >&2; exit 1; }
-
 # Connections of the session that did not go through mitmproxy: in proxy mode every
 # outside connection of its processes; in transparent mode the UDP that leaves the
 # namespace untunnelled (not DNS, not the tunnel itself).
@@ -158,38 +156,104 @@ watch_connections() {
 }
 
 cleanup() {
+  local status=$? failed=0
+  trap - EXIT
+  trap '' INT TERM HUP
   set +e
+  if [ -z "${ca_started:-}" ]; then exit "$status"; fi
   rm -f "$active"
   [ -n "${watch_pid:-}" ] && kill "$watch_pid" 2>/dev/null
-  "$launcher" stop >/dev/null 2>&1
-  systemctl --user unset-environment $proxy_vars $netns_vars
-  [ -s "$pasta_pid" ] && kill "$(cat "$pasta_pid")" 2>/dev/null
-  rm -f "$pasta_pid" "$netns_pid"
+  if [ -n "${session_requested:-}" ]; then
+    "$launcher" stop >/dev/null 2>&1 || failed=1
+  fi
+  if [ -n "${session_requested:-}" ]; then
+    if [ -s "$pasta_pid" ]; then
+      pid=$(cat "$pasta_pid")
+      [[ "$pid" =~ ^[1-9][0-9]+$ ]] && kill "$pid" 2>/dev/null
+    fi
+    rm -f "$pasta_pid" "$netns_pid"
+  fi
   [ -n "${mitm_pid:-}" ] && kill "$mitm_pid" 2>/dev/null && wait "$mitm_pid" 2>/dev/null
   echo "Removing the audit CA from the guest..."
-  guest /usr/bin/security remove-trusted-cert -d "$guest_ca" >/dev/null 2>&1
-  guest /usr/bin/security delete-certificate -c mitmproxy /Library/Keychains/System.keychain >/dev/null 2>&1
-  rm -f "$host_ca" "$home/prefix/Users/Shared/.league-audit-ca.sh"
-  [ -f "$host_keys" ] && mv "$host_keys" "$keys" && chmod 600 "$keys"
+  if [ -n "${trust_attempted:-}" ]; then
+    guest /usr/bin/security remove-trusted-cert -d "$guest_ca" >/dev/null 2>&1 || failed=1
+    guest /usr/bin/security delete-certificate -Z "$ca_hash" "$keychain" >/dev/null 2>&1 || failed=1
+    after=$(inventory) || failed=1
+    if grep -Fiq "$ca_hash" <<< "$after"; then failed=1; fi
+  fi
+  rm -f "$home/prefix/Users/Shared/.league-audit-ca.sh"
+  if [ "$failed" = 0 ]; then
+    rm -f "$host_ca"
+  else
+    echo "Audit cleanup could not be verified. Check guest trust for $ca_hash. Certificate retained at $host_ca." >&2
+  fi
+  if [ -f "$host_keys" ]; then
+    mv "$host_keys" "$keys" && chmod 600 "$keys" || failed=1
+  fi
   logs=("$log")
   if [ -s "$pcap" ] && [ -s "$keys" ]; then
     echo "Reading the pinned hosts with the clients' TLS keys..."
-    if python3 "$here/telemetry-audit-decrypt.py" "$pcap" "$keys" "$decrypted" "$log"; then
+    if check_budget && python3 "$here/telemetry-audit-decrypt.py" "$pcap" "$keys" "$decrypted" "$log"; then
       logs+=("$decrypted")
       echo "Log: $decrypted"
+    else
+      failed=1
     fi
   fi
   if [ "${LEAGUE_AUDIT_KEEP_CAPTURE:-0}" = 1 ]; then
     chmod 600 "$pcap" "$keys" 2>/dev/null
   else
-    rm -f "$pcap" "$keys"  # together they hold the session's credentials in the clear
+    rm -f "$pcap" "$keys" || failed=1  # together they hold the session's credentials in the clear
   fi
   echo "Log: $log"
   [ -f "$connections" ] && chmod 600 "$connections"
-  [ -s "$log" ] && python3 "$here/telemetry-audit-summary.py" "${logs[@]}" "$connections"
+  if [ -s "$log" ] && [ -f "$connections" ]; then
+    python3 "$here/telemetry-audit-summary.py" "${logs[@]}" "$connections" || failed=1
+  fi
+  if [ "$status" = 0 ]; then status=$failed; fi
+  exit "$status"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
+
+"$launcher" stop >/dev/null
+ca_hash=$(python3 - "$confdir/mitmproxy-ca-cert.pem" <<'PY_HASH'
+from pathlib import Path
+import hashlib, ssl, sys
+der = ssl.PEM_cert_to_DER_cert(Path(sys.argv[1]).read_text())
+print(hashlib.sha1(der, usedforsecurity=False).hexdigest().upper())
+PY_HASH
+)
+# Never remove a certificate that was trusted before this run.
+keychain=/Library/Keychains/System.keychain
+inventory() {
+  guest /bin/bash -c 'if [ -f /Library/Keychains/System.keychain ]; then security find-certificate -a -Z /Library/Keychains/System.keychain; fi'
+}
+before=$(inventory) || { echo "Cannot inspect guest certificates" >&2; exit 1; }
+if grep -Fiq "$ca_hash" <<< "$before" || [ -e "$host_ca" ] || [ -e "$host_keys" ]; then
+  echo "Previous audit state present. Review guest trust and temporary files first." >&2
+  exit 1
+fi
+ca_started=1
+install -m 644 "$confdir/mitmproxy-ca-cert.pem" "$host_ca"
+echo "Adding the audit CA to the guest System keychain..."
+# Darling ships no System keychain, so create one. Chromium (the Riot Client UI, the
+# League client UI) trusts a local root only through admin trust settings; the Riot
+# Client's BoringSSL loads every System keychain certificate. Runtimes older than
+# darling-lol's ocspd-less trust settings cannot store them (-2070): then only the
+# keychain copy is added and the Chromium hosts show up as refusing the CA.
+cat > "$home/prefix/Users/Shared/.league-audit-ca.sh" <<EOF_CA
+mkdir -p /Library/Keychains
+[ -f /Library/Keychains/System.keychain ] || security create-keychain -p '' /Library/Keychains/System.keychain
+if security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain $guest_ca 2>/dev/null; then
+  echo "  trusted as an admin root (Chromium and BoringSSL)"
+else
+  echo "  admin trust settings unavailable; keychain only (BoringSSL)"
+fi
+security find-certificate -a -Z /Library/Keychains/System.keychain | grep -Fiq "$ca_hash"
+EOF_CA
+trust_attempted=1
+guest /bin/bash /Users/Shared/.league-audit-ca.sh || { echo "Could not add the CA to the guest keychain" >&2; exit 1; }
 
 LEAGUE_AUDIT_LOG="$log" "$mitmdump" --set confdir="$confdir" "${mitm_mode[@]}" \
   --set ssl_insecure=false -q -s "$here/telemetry_audit_addon.py" &
@@ -197,21 +261,20 @@ mitm_pid=$!
 sleep 3
 kill -0 "$mitm_pid" 2>/dev/null || { mitm_pid=; echo "mitmdump did not start" >&2; exit 1; }
 
-# The managed session reads the user manager's environment when it starts.
+# Pass settings only to this launch via the unit’s private EnvironmentFile.
+session_requested=1
 rm -f "$pasta_pid" "$netns_pid"
 if [ "$mode" = transparent ]; then
   ( umask 077; : > "$host_keys"; : > "$pcap" )
-  systemctl --user set-environment RCLOL_NETNS_HOOK="$here/audit-netns.sh" \
+  "$launcher" _audit-start RCLOL_NETNS_HOOK="$here/audit-netns.sh" \
     LEAGUE_AUDIT_WG_CONF="$confdir/wireguard.conf" LEAGUE_AUDIT_WG_PORT="$wg_port" \
     LEAGUE_AUDIT_PASTA_PID="$pasta_pid" LEAGUE_AUDIT_NETNS_PID="$netns_pid" PASTA="$PASTA" WG="$WG" \
     LEAGUE_AUDIT_PCAP="$pcap" SSLKEYLOGFILE="$guest_keys" RCLOL_KEEP_HOST_ENV=SSLKEYLOGFILE
 else
-  systemctl --user set-environment http_proxy="$proxy" https_proxy="$proxy" HTTP_PROXY="$proxy" \
+  "$launcher" _audit-start http_proxy="$proxy" https_proxy="$proxy" HTTP_PROXY="$proxy" \
     HTTPS_PROXY="$proxy" no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost \
     RCLOL_KEEP_HOST_ENV="${proxy_vars% RCLOL_KEEP_HOST_ENV}"
 fi
-"$launcher" start
-systemctl --user unset-environment $proxy_vars $netns_vars
 : > "$connections"
 watch_connections &
 watch_pid=$!
@@ -225,6 +288,7 @@ echo "Recording ($mode mode) to $log. Use the client (log in, open the store, st
 deadline=$(( $(date +%s) + ${duration:-0} ))
 while kill -0 "$mitm_pid" 2>/dev/null; do
   sleep 2 & wait $!
+  check_budget || exit 1
   case $(systemctl --user is-active "$unit" 2>/dev/null) in
     active|activating|reloading) ;;
     *) echo "The session ended."; break;;

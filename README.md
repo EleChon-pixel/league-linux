@@ -17,6 +17,8 @@ Upstream's own runtime includes platform compatibility code; it has not been
 comprehensively security-audited.
 Not affiliated with or endorsed by Riot Games; see the [disclaimer](#disclaimer).
 
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
 ## Local launcher
 
 Requires Python 3.10+, GTK 4 Python bindings for the window, and a systemd user
@@ -26,6 +28,10 @@ session. On Pop!_OS, the existing system Python supplies GTK.
 python3 league_linux.py install
 ~/.local/bin/league-linux gui
 ```
+
+After updating the checkout, rerun `python3 league_linux.py install` with the
+session stopped to refresh the service and desktop files. Check the launcher
+version with `league-linux --version`.
 
 The application menu has three entries: **League of Legends** starts the session
 in one click, or brings the Riot Client back to the front if it is already
@@ -62,7 +68,10 @@ The reviewed bootstrap downloads can be found under `.cache/` when prepared
 by the developer; they are not executed by installing this launcher.
 The Ubuntu `nix-bin` 2.18 package is too old for this integration.
 On Pop!_OS/Ubuntu the mapping helpers are provided by `sudo apt-get install uidmap`.
-The doctor checks the prerequisites without starting Darling or Riot.
+The doctor lists build prerequisites, desktop tools, the systemd user unit and
+optional diagnostics without starting Darling or Riot. Missing optional tools do
+not block a build. On a new machine the client and runtime are expected to be
+missing until installed.
 
 ```sh
 python3 league_linux.py doctor
@@ -78,6 +87,20 @@ Completed Nix downloads and compilation files are reused on a retry. Upstream
 stages its initial source fetch in a temporary checkout, so a failed first fetch
 may need to download those sources again. Re-run after fixing the reported error.
 Do not run the launcher or build as root.
+
+The manager's **Build runtime** button shows the current stage and recent
+output. Closing the window leaves the build running. The CLI prints the same
+stages. Long builds can spend substantial time in a single stage.
+
+### Roll back a runtime update
+
+When a build selects a different package, the launcher keeps the previous
+validated Nix package rooted at `package-previous`. Stop the session and run
+`league-linux rollback` to select that package and rebuild and validate its
+runtime. This can take as long as a build. On failure the saved link remains
+for a retry. The command consumes the restore point after successful validation.
+It cannot undo prefix changes, client updates or saved data changes. Keep
+separate backups for those. Custom backends do not support package management.
 
 Runtime builds use a `022` umask because macOS `launchctl` refuses group-writable
 `LaunchDaemons` directories. An older prefix created with a `002` umask may
@@ -118,7 +141,8 @@ an absolute path to another rootless Darling launcher, which is used by offline
 integration tests. The default backend is the Nix package built by `prepare`.
 Region defaults to EUNE; change it to your actual account region before launch.
 GPU `auto` leaves selection to the driver; `nvidia` requests PRIME offload.
-The `intel` selector currently targets this laptop's Intel 8086:46a6 GPU.
+The `intel` selector uses the first Intel PCI graphics device discovered in
+`/sys/class/drm`. If none is visible, use `league-linux configure --gpu auto`.
 
 ## Machine identity
 
@@ -206,12 +230,15 @@ installed. Runtimes older than this support only a proxy mode
 A dedicated CA is trusted in the guest only for the run (System keychain plus admin
 trust settings, so both the Riot Client and Chromium accept it) and removed
 afterwards. Hosts that refuse it are pinned: they are listed, and later connections
-to them pass through untouched so login and chat keep working. Credentials, tokens and
-account names are redacted before anything is written to
-`~/.local/share/league-linux/audit/telemetry-*.jsonl`. The summary at the end lists
-contacted hosts, endpoints, DNS lookups, non-HTTP connections (endpoints only), the
-machine identity fields that were sent, any Linux/Darling/host-hardware telltales, and
-connections that did not go through mitmproxy.
+to them pass through untouched so login and chat keep working. Audit JSONL under `~/.local/share/league-linux/audit/` retains HTTP origins,
+methods, status, sizes and selected platform fields. URL paths, queries, arbitrary
+headers, free text, form data, binary previews and oversized bodies are omitted.
+**Treat logs as private.** Hostnames, DNS and connection metadata can still identify
+activity. Older logs may contain credentials. Review them locally before sharing.
+
+Audit settings are scoped to this service. If certificate cleanup fails, the
+script reports the certificate fingerprint and exits with an error. Review guest
+trust before starting another session. A power loss or SIGKILL can prevent cleanup.
 
 While it records, use the client itself (log in, start a practice game). The audit
 starts the session; "Play League" in the application menu leaves a recorded session
@@ -240,6 +267,22 @@ What stays unreadable:
 - Game traffic (UDP to the game server) leaves the namespace directly. Riot encrypts it
   with an extra layer beyond the per-match key on the game's command line. Not
   attempted either.
+
+### Audit storage
+
+Only one audit may run at a time. The script checks the audit directory against
+a 512 MiB budget at startup and every two seconds. Set `LEAGUE_AUDIT_MAX_MIB`
+to change this threshold. This is a soft stop. A fast writer or final processing
+can exceed it. When an audit ends, preview completed files older than 14 days
+and additional oldest files above the chosen storage target with
+
+```sh
+league-linux audit-clean --days 14 --max-mib 512
+```
+
+Add `--apply` to remove matching timestamped audit outputs. The command checks
+the selection again at execution time. It skips symlinks, certificate stores,
+other files and game data. No automatic deletion of past runs takes place.
 
 ### What one component asks for
 
@@ -288,11 +331,12 @@ from November 6 ran guest commands. Neither report tests the current pin.
 
 ## Remove the local integration
 
-Stop the session, then remove the generated user service, the desktop entries
-(`league-linux.desktop`, `league-linux-play.desktop`, `league-linux-quit.desktop`) and
-`~/.local/bin/league-linux`, and run `systemctl --user daemon-reload`.
-Runtime data and the checkout are intentionally preserved for manual removal.
-Nix installation/removal is separate and follows its official documentation.
+With the session stopped, run `league-linux uninstall` from the account that
+installed it. This removes the three desktop entries, user service and CLI
+wrapper, then reloads systemd. It refuses to delete modified files. Use the
+original checkout and Python interpreter if a path differs. The runtime,
+prefix, saved games, diagnostic records, Nix installation and checkout remain
+in place.
 
 ## Disclaimer
 

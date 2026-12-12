@@ -299,9 +299,9 @@ class ManagerTests(unittest.TestCase):
             self.manager.stop_backend()
         self.assertEqual(calls, [("kill", 4242, signal.SIGTERM), ("run", ["backend", "--stop"])])
 
-    def test_unit_treats_backend_shutdown_exit_as_success(self):
+    def test_unit_does_not_mask_failed_start(self):
         text = app.unit_text(self.manager)
-        self.assertIn("SuccessExitStatus=1", text)
+        self.assertNotIn("SuccessExitStatus=", text)
 
     def test_cosmic_terminal_action_uses_argument_separator(self):
         with patch("shutil.which", side_effect=lambda name: "/usr/bin/cosmic-term" if name == "cosmic-term" else None), \

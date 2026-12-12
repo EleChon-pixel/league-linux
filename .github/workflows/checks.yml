@@ -1,0 +1,48 @@
+name: Launcher checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.10', '3.12', '3.14']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: |
+          python -m compileall -q league_linux.py audit_storage.py scripts tests
+          for script in scripts/*.sh; do bash -n "$script"; done
+          python -m unittest discover -s tests -v
+          python league_linux.py --version
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check version and package tracked sources
+        run: |
+          version=$(python3 -c 'from league_linux import VERSION; print(VERSION)')
+          test "$GITHUB_REF_NAME" = "v$version"
+          git archive --prefix="league-linux-$version/" --format=tar.gz HEAD > league-linux.tar.gz
+          sha256sum league-linux.tar.gz > SHA256SUMS
+      - name: Publish tagged source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes league-linux.tar.gz SHA256SUMS
