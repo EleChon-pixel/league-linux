@@ -43,6 +43,12 @@ service and desktop entries. Run the installer to fill in paths for your account
 
 ![League Linux manager before runtime installation](docs/examples/launcher.png)
 
+Window detection uses `xdotool` on X11 or Xwayland. Install `xwininfo` to
+distinguish hidden windows and `pgrep` to detect a game while it loads.
+If Play cannot focus the client, it only restarts an older session when it
+can confirm that no mapped window or game process remains. Use **Quit League**
+to stop the session manually if these checks are unavailable.
+
 ## Build the compatibility runtime
 
 The rootless build needs modern Nix (>=2.24), `uidmap` helpers, Bubblewrap,

@@ -334,12 +334,15 @@ class Manager:
                 # through the normal stop path. The game-process check keeps a match
                 # launch (window briefly absent) from tripping it.
                 display = os.environ.get("DISPLAY")
-                if client_windows_present(display) is None:
+                if not display or not shutil.which("xdotool") or not shutil.which("pgrep"):
                     return
                 seen = False
                 gone_since = None
                 while not interrupted and child.poll() is None:
-                    if client_windows_present(display) or game_process_running():
+                    active = session_activity(display)
+                    if active is None:
+                        gone_since = None
+                    elif active:
                         seen, gone_since = True, None
                     elif seen:
                         now = time.monotonic()
@@ -427,18 +430,23 @@ def desktop_entries(binary):
             for key, name in names.items()}
 
 
-def game_process_running():
-    """True while the League game process is up (it exists before its window during a
-    match launch, so the window watcher must not quit then)."""
+def session_activity(display):
+    """Only a confirmed absence of both windows and game permits automatic shutdown."""
+    windows = client_windows_present(display)
+    if windows is not False:
+        return windows
     if not shutil.which("pgrep"):
-        return False
+        return None
+    # The game process exists before its window appears during match loading.
     found = subprocess.run(["pgrep", "-f", "Contents/MacOS/LeagueofLegends"],
                            capture_output=True, text=True, check=False)
-    return bool(found.stdout.strip())
+    if found.returncode not in (0, 1) or found.stderr:
+        return None
+    return found.returncode == 0
 
 
 def client_windows_present(display):
-    """True if any mapped client or game window exists on the display."""
+    """True for a mapped window, False for none, None if the probe failed."""
     if not display or not shutil.which("xdotool"):
         return None  # cannot tell; callers treat this as "do not act"
     env = {**os.environ, "DISPLAY": display}
@@ -446,13 +454,20 @@ def client_windows_present(display):
     for cls in CLIENT_WINDOW_CLASSES:
         found = subprocess.run(["xdotool", "search", "--class", cls],
                                capture_output=True, text=True, check=False, env=env)
+        # xdotool exits 1 with no diagnostic for an empty search.
+        if found.returncode not in (0, 1) or found.stderr:
+            return None
         for window in found.stdout.split():
             if not mapped:
                 return True
             state = subprocess.run(["xwininfo", "-id", window], capture_output=True,
-                                   text=True, check=False, env=env).stdout
-            if "IsViewable" in state:
+                                   text=True, check=False, env=env)
+            if state.returncode:
+                return None
+            if "IsViewable" in state.stdout:
                 return True
+            if "IsUnMapped" not in state.stdout and "IsUnviewable" not in state.stdout:
+                return None
     return False
 
 
@@ -470,9 +485,10 @@ def raise_client_windows():
                                check=False).stdout if shutil.which("xwininfo") else ""
         if "IsUnMapped" in state:
             continue
-        subprocess.run(["xdotool", "windowmap", window, "windowactivate", window],
-                       capture_output=True, check=False)
-        raised = True
+        result = subprocess.run(["xdotool", "windowmap", window, "windowactivate", window],
+                                capture_output=True, check=False)
+        if result.returncode == 0:
+            raised = True
     return raised
 
 
@@ -650,8 +666,8 @@ def main(argv=None):
         elif args.command == "play":
             # The desktop entry has no terminal: report the outcome as a notification.
             try:
-                running = manager.status()["service"].get("ActiveState") in ("active", "activating")
-                if running:
+                state = manager.status()["service"].get("ActiveState")
+                if state in ("active", "activating"):
                     # A second start is a no-op; bring the existing client forward instead.
                     if raise_client_windows():
                         return 0
@@ -662,8 +678,11 @@ def main(argv=None):
                                "The recorded session keeps running; use its window, or Quit League to end the audit.")
                         return 0
                     age = manager.session_age()
-                    if age is not None and age < STARTUP_GRACE_SECONDS:
+                    if state == "activating" or (age is not None and age < STARTUP_GRACE_SECONDS):
                         notify("League is starting", "The Riot Client window opens in a few seconds.")
+                        return 0
+                    if age is None or session_activity(os.environ.get("DISPLAY")) is not False:
+                        notify("League is running", "Session left open. Use Quit League to stop it.")
                         return 0
                     # Closing the Riot Client's window keeps it running for the macOS
                     # menu-bar icon, which Darling lacks: restart to get a window back.

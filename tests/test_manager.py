@@ -206,6 +206,7 @@ class ManagerTests(unittest.TestCase):
         with patch.object(app.Manager, "status", return_value=running), \
                 patch.object(app.Manager, "audit_active", return_value=False), \
                 patch.object(app.Manager, "session_age", return_value=600.0), \
+                patch.object(app, "session_activity", return_value=False), \
                 patch.object(app.Manager, "stop") as stop, \
                 patch.object(app.Manager, "start") as start, \
                 patch.object(app, "raise_client_windows", return_value=False), \
@@ -215,6 +216,31 @@ class ManagerTests(unittest.TestCase):
         start.assert_called_once_with()
         self.assertEqual([c.args[0] for c in notify.call_args_list],
                          ["Restarting League", "Starting League"])
+
+    def test_play_requires_confirmed_inactivity_before_restart(self):
+        for age, activity in ((600, True), (600, None), (None, False)):
+            with self.subTest(age=age, activity=activity), \
+                    patch.object(app.Manager, "status", return_value={"service": {"ActiveState": "active"}}), \
+                    patch.object(app.Manager, "audit_active", return_value=False), \
+                    patch.object(app.Manager, "session_age", return_value=age), \
+                    patch.object(app.Manager, "stop") as stop, patch.object(app.Manager, "start") as start, \
+                    patch.object(app, "raise_client_windows", return_value=False), \
+                    patch.object(app, "session_activity", return_value=activity), patch.object(app, "notify"):
+                self.assertEqual(app.main(["play"]), 0)
+                stop.assert_not_called()
+                start.assert_not_called()
+
+    def test_session_activity_during_match_load_and_probe_errors(self):
+        with patch.object(app, "client_windows_present", return_value=False), \
+                patch("shutil.which", return_value="/usr/bin/pgrep"), patch("subprocess.run") as run:
+            for status, expected in ((0, True), (1, False), (2, None)):
+                run.return_value = subprocess.CompletedProcess([], status, "", "")
+                self.assertIs(app.session_activity(":1"), expected)
+        with patch("shutil.which", return_value=None):
+            self.assertIsNone(app.session_activity(":1"))
+        with patch("shutil.which", return_value="/usr/bin/xdotool"), patch("subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, "", "Cannot open display")
+            self.assertIsNone(app.session_activity(":1"))
 
     def test_play_leaves_audited_or_starting_sessions_running(self):
         running = {"service": {"ActiveState": "active"}}
