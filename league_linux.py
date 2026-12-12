@@ -388,27 +388,8 @@ def unit_text(manager):
         raise Error("Newlines are unsupported in install paths")
     # EnvironmentFile is a single path directive, not an Exec argument list.
     env_file = env_file.replace("%", "%%")
-    return f"""[Unit]
-Description=League Linux compatibility session
-After=graphical-session.target
-
-[Service]
-Type=exec
-Environment=LEAGUE_LINUX_HOME={systemd_quote(manager.home)}
-EnvironmentFile=-{env_file}
-ExecStart={command} _session
-ExecStop={command} _stop-backend
-Restart=no
-# The Riot backend returns 1 from its own graceful shutdown, so a normal stop
-# should not leave the unit "failed". (A play restart also does reset-failed.)
-SuccessExitStatus=1
-KillMode=control-group
-TimeoutStopSec=90
-UMask=0077
-Nice=5
-StandardOutput=journal
-StandardError=journal
-"""
+    return (ROOT / "integration" / (UNIT + ".in")).read_text().format(
+        home=systemd_quote(manager.home), env_file=env_file, command=command)
 
 
 def install(manager):
@@ -420,15 +401,18 @@ def install(manager):
     binary = Path.home() / ".local/bin/league-linux"
     for path in (unit, desktop, binary):
         path.parent.mkdir(parents=True, exist_ok=True)
-    unit.write_text(unit_text(manager))
     import shlex
-    binary.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(ROOT / "league_linux.py")]) + ' "$@"\n')
+    command = shlex.join([sys.executable, str(ROOT / "league_linux.py")])
+    wrapper = (ROOT / "integration/league-linux.in").read_text().format(command=command)
+    entries = desktop_entries(binary)
+    unit.write_text(unit_text(manager))
+    binary.write_text(wrapper)
     binary.chmod(0o755)
-    desktop.write_text(desktop_entries(binary)["manager"])
+    desktop.write_text(entries["manager"])
     play = data / "applications/league-linux-play.desktop"
-    play.write_text(desktop_entries(binary)["play"])
+    play.write_text(entries["play"])
     quit_entry = data / "applications/league-linux-quit.desktop"
-    quit_entry.write_text(desktop_entries(binary)["quit"])
+    quit_entry.write_text(entries["quit"])
     manager.run(["systemctl", "--user", "daemon-reload"], capture=True)
     print(f"Installed {binary}\nDesktop entries: {desktop}, {play}, {quit_entry}\nUser service: {unit}\n"
           "No login autostart enabled.")
@@ -438,46 +422,9 @@ def desktop_entries(binary):
     """The manager window entry and the one-click play and quit entries."""
     # Desktop quoting is similar to Exec syntax, but dollar signs are literal.
     executable = str(binary).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
-    manager = f"""[Desktop Entry]
-Type=Application
-Name=League Linux
-Comment=Manage the experimental macOS League compatibility runtime
-Exec="{executable}" gui
-Icon=applications-games
-Terminal=false
-Categories=Game;
-StartupNotify=true
-"""
-    play = f"""[Desktop Entry]
-Type=Application
-Name=League of Legends
-Comment=Start the Riot Client in the League Linux runtime
-Exec="{executable}" play
-Icon=applications-games
-Terminal=false
-Categories=Game;
-Keywords=League;Riot;LoL;
-Actions=stop;manager;
-
-[Desktop Action stop]
-Name=Stop session
-Exec="{executable}" stop
-
-[Desktop Action manager]
-Name=Open League Linux manager
-Exec="{executable}" gui
-"""
-    quit_entry = f"""[Desktop Entry]
-Type=Application
-Name=Quit League
-Comment=Close the Riot Client, League and the League Linux runtime
-Exec="{executable}" quit
-Icon=application-exit
-Terminal=false
-Categories=Game;
-Keywords=League;Riot;LoL;Exit;Stop;Close;
-"""
-    return {"manager": manager, "play": play, "quit": quit_entry}
+    names = {"manager": "league-linux", "play": "league-linux-play", "quit": "league-linux-quit"}
+    return {key: (ROOT / "integration" / f"{name}.desktop.in").read_text().format(executable=executable)
+            for key, name in names.items()}
 
 
 def game_process_running():

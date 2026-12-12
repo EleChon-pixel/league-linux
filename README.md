@@ -38,6 +38,11 @@ start-up problems as desktop notifications. Installation does not start a
 game or enable a service at login. Keep this checkout at its current path, since
 the entry and service reference it.
 
+The [integration templates](integration/) supply the shell launcher, user
+service and desktop entries. Run the installer to fill in paths for your account.
+
+![League Linux manager before runtime installation](docs/examples/launcher.png)
+
 ## Build the compatibility runtime
 
 The rootless build needs modern Nix (>=2.24), `uidmap` helpers, Bubblewrap,
@@ -74,7 +79,7 @@ need its affected directory permissions corrected before startup; see the
 local status file for this host's repair and remaining setup dependencies.
 
 If Nix repeatedly loses a large dependency download, the optional
-`scripts/cache-dependency.py /nix/store/HASH-NAME` helper resumes that official
+`python3 scripts/cache-dependency.py /nix/store/HASH-NAME` helper resumes that official
 archive using system curl and imports it through Nix's normal signature and
 content verification. Then rerun `prepare`. No trust settings are relaxed.
 
@@ -270,7 +275,10 @@ runtime by running macOS `uname` commands and requiring Darwin/x86_64 output.
 It uses the normal operation lock and upstream's namespace-local shutdown.
 It does not start Riot or League, and refuses an incomplete runtime.
 
-The latest local results are in `docs/LOCAL-STATUS.md`.
+See [local test notes](docs/LOCAL-STATUS.md) for historical results. The
+[service check](docs/examples/service-smoke.log) from November 5, 2026 used a
+fake backend. The [runtime check](docs/examples/runtime-smoke-integration.log)
+from November 6 ran guest commands. Neither report tests the current pin.
 
 ## Remove the local integration
 

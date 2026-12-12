@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Quit League
+Comment=Close the Riot Client, League and the League Linux runtime
+Exec="{executable}" quit
+Icon=application-exit
+Terminal=false
+Categories=Game;
+Keywords=League;Riot;LoL;Exit;Stop;Close;

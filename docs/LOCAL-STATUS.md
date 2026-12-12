@@ -62,11 +62,11 @@ The sections below are the setup log from the first days and are kept as written
   files (SDK and prefix overlays, 0 failures) and synced the trust store.
   Evidence: `verification/prepare-integration.log`.
 - `python3 scripts/runtime-smoke.py` passed (Darwin/x86_64).
-  Evidence: `verification/runtime-smoke-integration.log`.
+  [Saved output](examples/runtime-smoke-integration.log).
 - Removed the unused `~/.darling` experiment prefix and the obsolete pre-signing
   backups.
 
-## Continue
+## Next steps as of 2026-11-06 (since done)
 
 Next is the interactive client install, run from a terminal:
 `python3 league_linux.py install-client`. Riot shows its own login; no account
@@ -84,7 +84,7 @@ automation is provided. Gameplay and online sessions remain untested.
   creation check under an inherited `0002` umask.
 - The live user-service smoke check passed with a fake backend: start, display
   environment delivery, clean stop, and preservation of an unrelated process.
-  Evidence: `verification/service-smoke.log`.
+  [Saved output](examples/service-smoke.log).
 - Added `scripts/runtime-smoke.py` to check real Darwin/x86_64 command output
   and use upstream's namespace-local shutdown. Syntax validation passed; its
   operation lock correctly refuses to overlap the running build.

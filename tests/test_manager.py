@@ -142,6 +142,24 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaisesRegex(app.Error, "unavailable"):
                 self.manager.status()
 
+    def test_install_renders_portable_files_and_working_cli(self):
+        home = Path(self.tmp.name) / "user with spaces"
+        config, data = home / "config", home / "data"
+        with patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(config),
+                                     "XDG_DATA_HOME": str(data)}), \
+                patch.object(self.manager, "run") as run, patch("builtins.print"):
+            app.install(self.manager)
+            run.assert_called_once_with(["systemctl", "--user", "daemon-reload"], capture=True)
+            binary = home / ".local/bin/league-linux"
+            result = subprocess.run([binary, "--help"], check=True, capture_output=True, text=True)
+            self.assertIn("install-client", result.stdout)
+            unit = (config / "systemd/user" / app.UNIT).read_text()
+            self.assertIn(f'EnvironmentFile=-{self.home}/session.env', unit)
+            self.assertIn(f'"{app.ROOT}/league_linux.py" _session', unit)
+            for suffix, action in (("", "gui"), ("-play", "play"), ("-quit", "quit")):
+                entry = data / f"applications/league-linux{suffix}.desktop"
+                self.assertIn(f'Exec="{binary}" {action}\n', entry.read_text())
+
     def test_play_entry_starts_session_and_offers_stop_and_manager(self):
         entries = app.desktop_entries(Path('/home/u/my "bin"/league%linux'))
         play = entries["play"]
